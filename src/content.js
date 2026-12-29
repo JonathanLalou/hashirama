@@ -6,6 +6,7 @@ let filters = { minBytes: 0, maxBytes: 0, extensions: ["jpg", "jpeg", "png", "we
 const seen = new Set();
 let queue = Promise.resolve();
 let observer = null, scanInterval = null, scrollInterval = null, loadListener = null;
+let automaticScroll = true;
 
 const log = (...args) => console.log("[Hashirama][Content]", ...args);
 const pad = n => String(n).padStart(4, "0");
@@ -41,6 +42,34 @@ async function determineSize(src) {
     return 0;
   }
 }
+const extensionFromMime = mime => ({
+  "image/jpeg": "jpg", "image/jpg": "jpg", "image/png": "png",
+  "image/webp": "webp", "image/gif": "gif", "image/avif": "avif",
+  "image/bmp": "bmp", "image/tiff": "tif", "image/svg+xml": "svg",
+  "image/x-icon": "ico", "image/vnd.microsoft.icon": "ico"
+})[String(mime || "").split(";")[0].trim().toLowerCase()] || "";
+async function sniffImageExtension(blob) {
+  if (blob.type) {
+    const fromMime = extensionFromMime(blob.type);
+    if (fromMime) return fromMime;
+  }
+  // Some sites create object URLs from Blobs without setting a MIME type.
+  // Inspect the file signature as a fallback so these images can still be saved.
+  try {
+    const bytes = new Uint8Array(await blob.slice(0, 32).arrayBuffer());
+    const starts = (...signature) => signature.every((byte, index) => bytes[index] === byte);
+    if (starts(0xFF, 0xD8, 0xFF)) return "jpg";
+    if (starts(0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)) return "png";
+    if (starts(0x47, 0x49, 0x46, 0x38)) return "gif";
+    if (starts(0x42, 0x4D)) return "bmp";
+    if (starts(0x52, 0x49, 0x46, 0x46) && String.fromCharCode(...bytes.slice(8, 12)) === "WEBP") return "webp";
+    if (String.fromCharCode(...bytes.slice(4, 12)).includes("ftypavif")) return "avif";
+    if (String.fromCharCode(...bytes.slice(0, 4)) === "<svg") return "svg";
+  } catch (error) {
+    log("Could not inspect blob signature:", error);
+  }
+  return "";
+}
 function blobToDataUrl(blob) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -50,11 +79,38 @@ function blobToDataUrl(blob) {
   });
 }
 async function processImage(src, sequence) {
-  const ext = extensionOf(src);
-  if (!filters.extensions.includes(ext)) {
-    log("Skipped extension", { sequence, ext, src }); return;
+  let ext = extensionOf(src);
+  let size = 0;
+  let downloadUrl = src;
+
+  // A blob: URL has no filename extension. Fetch its bytes first, then derive
+  // the real extension from the Blob MIME type (or its file signature).
+  if (src.startsWith("blob:")) {
+    try {
+      const response = await fetch(src);
+      if (!response.ok) throw new Error(`Blob fetch failed: ${response.status}`);
+      const blob = await response.blob();
+      size = blob.size;
+      ext = await sniffImageExtension(blob);
+      if (!ext) {
+        log("Skipped blob: unable to determine image format", { sequence, mimeType: blob.type, size, src });
+        return;
+      }
+      if (!filters.extensions.includes(ext)) {
+        log("Skipped blob extension", { sequence, ext, mimeType: blob.type, src }); return;
+      }
+      downloadUrl = await blobToDataUrl(blob);
+      log("Blob image prepared", { sequence, ext, mimeType: blob.type, size, src });
+    } catch (error) {
+      log("Blob conversion failed", { sequence, src, error }); return;
+    }
+  } else {
+    if (!filters.extensions.includes(ext)) {
+      log("Skipped extension", { sequence, ext, src }); return;
+    }
+    size = await determineSize(src);
   }
-  const size = await determineSize(src);
+
   if ((filters.minBytes > 0 && size > 0 && size < filters.minBytes) ||
       (filters.maxBytes > 0 && size > 0 && size > filters.maxBytes)) {
     log("Skipped size", { sequence, size, src }); return;
@@ -62,20 +118,10 @@ async function processImage(src, sequence) {
   if ((filters.minBytes > 0 || filters.maxBytes > 0) && size === 0)
     log("Size unknown; image accepted because its size could not be measured", { sequence, src });
 
-  let downloadUrl = src;
-  if (src.startsWith("blob:")) {
-    try {
-      const response = await fetch(src);
-      if (!response.ok) throw new Error(`Blob fetch failed: ${response.status}`);
-      downloadUrl = await blobToDataUrl(await response.blob());
-    } catch (error) {
-      log("Blob conversion failed", { sequence, src, error }); return;
-    }
-  }
   if (!isSaving) { log("Session stopped before dispatch", { sequence, src }); return; }
 
   const filename = filenameFor(ext);
-  log("Dispatching download in discovery order", { sequence, filename, size, src });
+  log("Dispatching download in discovery order", { sequence, filename, size, src, isBlob: src.startsWith("blob:") });
   const response = await chrome.runtime.sendMessage({ action: "download", url: downloadUrl, filename });
   if (response?.success) log("Download accepted", { sequence, filename, downloadId: response.downloadId });
   else log("Download request failed", { sequence, filename, error: response?.error });
@@ -93,6 +139,19 @@ function scanAllImages() {
   if (!isSaving) return;
   document.querySelectorAll("img").forEach(img => enqueue(img.currentSrc || img.src));
 }
+function setAutomaticScroll(enabled) {
+  automaticScroll = Boolean(enabled);
+  if (scrollInterval !== null) clearInterval(scrollInterval);
+  scrollInterval = null;
+  if (isSaving && automaticScroll) {
+    scrollInterval = setInterval(() => {
+      if (!isSaving || !automaticScroll) return;
+      window.scrollBy(0, Math.max(1, window.innerHeight * 0.9));
+      scanAllImages();
+    }, 700);
+  }
+  log("Automatic scroll changed", { enabled: automaticScroll, active: isSaving });
+}
 function startMonitoring(options = {}) {
   if (isSaving) stopMonitoring();
   currentPrefix = options.prefix || "";
@@ -101,6 +160,7 @@ function startMonitoring(options = {}) {
     maxBytes: Math.max(0, Number(options.maxBytes) || 0),
     extensions: Array.isArray(options.extensions) ? options.extensions.map(x => String(x).toLowerCase().replace(/^\./, "")) : ["jpg","jpeg","png","webp"]
   };
+  automaticScroll = options.autoScroll !== false;
   isSaving = true; counter = 1; seen.clear(); queue = Promise.resolve();
   log("Session started", { prefix: currentPrefix, filters });
   // Crucial: scan synchronously at start, including images already on screen.
@@ -110,11 +170,14 @@ function startMonitoring(options = {}) {
   loadListener = event => { if (event.target instanceof HTMLImageElement) scanAllImages(); };
   document.addEventListener("load", loadListener, true);
   scanInterval = setInterval(scanAllImages, 500);
-  scrollInterval = setInterval(() => {
-    if (!isSaving) return;
-    window.scrollBy(0, Math.max(1, window.innerHeight * 0.9));
-    scanAllImages();
-  }, 700);
+  if (automaticScroll) {
+    scrollInterval = setInterval(() => {
+      if (!isSaving || !automaticScroll) return;
+      window.scrollBy(0, Math.max(1, window.innerHeight * 0.9));
+      scanAllImages();
+    }, 700);
+  }
+  log("Automatic scroll setting", { enabled: automaticScroll });
   publish(false);
 }
 function stopMonitoring() {
@@ -132,8 +195,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     sendResponse({ success: true, active: true });
   } else if (message.action === "stop") {
     stopMonitoring(); sendResponse({ success: true, active: false, saved: seen.size });
+  } else if (message.action === "setAutoScroll") {
+    setAutomaticScroll(message.enabled);
+    sendResponse({ success: true, enabled: automaticScroll });
   } else if (message.action === "getContentState") {
-    sendResponse({ active: isSaving, saved: seen.size });
+    sendResponse({ active: isSaving, saved: seen.size, autoScroll: automaticScroll });
   }
 });
 log("Content script ready", location.href);
