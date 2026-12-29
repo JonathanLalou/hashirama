@@ -96,10 +96,23 @@ async function processImage(src, sequence) {
       // Prefer the Blob captured when createObjectURL was called. It remains
       // available even if the page revokes the URL before our scan completes.
       let blob = blobCache.get(src);
+
+      // The DOM can expose the object URL just before the MAIN-world bridge
+      // message arrives. Wait briefly for the original Blob before fetching a
+      // URL that the page may already have revoked.
+      if (!blob) {
+        for (let attempt = 0; attempt < 20 && !blob; attempt++) {
+          await new Promise(resolve => setTimeout(resolve, 50));
+          blob = blobCache.get(src);
+        }
+      }
       if (!blob) {
         const response = await fetch(src);
         if (!response.ok) throw new Error(`Blob fetch failed: ${response.status}`);
         blob = await response.blob();
+      }
+      if (!blob || typeof blob.size !== "number") {
+        throw new Error("Captured object is not a readable Blob");
       }
       size = blob.size;
       ext = await sniffImageExtension(blob);
@@ -139,6 +152,13 @@ async function processImage(src, sequence) {
   publish();
 }
 function enqueue(src) {
+  // Some viewers expose wrapper objects while swapping images. Only strings
+  // are valid URL candidates; do not pass objects to extension detection.
+  if (typeof src !== "string") {
+    if (src != null) log("Ignored non-string image source", { sourceType: typeof src, source: src });
+    return;
+  }
+  src = src.trim();
   if (!isSaving || !src || seen.has(src)) return;
   seen.add(src);
   const sequence = seen.size;
@@ -215,6 +235,9 @@ function startMonitoring(options = {}) {
     }, 700);
   }
   log("Automatic scroll setting", { enabled: automaticScroll });
+  // Process captured Blob URLs even when a custom viewer does not expose them
+  // through a normal <img> or CSS background.
+  for (const url of blobCache.keys()) enqueue(url);
   publish(false);
 }
 function stopMonitoring() {
@@ -236,9 +259,12 @@ window.addEventListener("message", event => {
       typeof data.blob.arrayBuffer !== "function") return;
   blobCache.set(data.url, data.blob);
   log("Captured page Blob object", { url: data.url, size: data.blob.size, mimeType: data.blob.type || data.mimeType || "" });
-  // The Blob can be created before the corresponding <img> is inserted or its
-  // src is assigned. Re-scan immediately and let the observer/interval catch
-  // subsequent DOM changes as well.
+
+  // Queue the captured Blob directly. Japscan may create it after a JavaScript
+  // action and render it through a custom viewer, without a discoverable <img>.
+  if (isSaving) enqueue(data.url);
+
+  // Also inspect the DOM in case the URL is assigned to an image afterwards.
   if (isSaving) scanAllImages();
 });
 // Ask the MAIN-world bridge to replay Blob URLs created before this listener
