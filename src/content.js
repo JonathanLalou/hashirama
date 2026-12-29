@@ -7,6 +7,7 @@ const seen = new Set();
 let queue = Promise.resolve();
 let observer = null, scanInterval = null, scrollInterval = null, loadListener = null;
 let automaticScroll = true;
+const blobCache = new Map();
 
 const log = (...args) => console.log("[Hashirama][Content]", ...args);
 const pad = n => String(n).padStart(4, "0");
@@ -21,7 +22,11 @@ const extensionOf = value => {
 const filenameFor = ext => `${currentPrefix ? sanitize(currentPrefix) + "_" : ""}${pad(counter++)}.${ext}`;
 
 function publish(stopped = !isSaving) {
-  chrome.runtime.sendMessage({ action: "updateCounter", saved: seen.size, stopped }).catch(() => {});
+  chrome.runtime.sendMessage({
+    action: "updateCounter", saved: seen.size, stopped, active: isSaving,
+    autoScroll: automaticScroll, prefix: currentPrefix,
+    minBytes: filters.minBytes, maxBytes: filters.maxBytes, extensions: filters.extensions
+  }).catch(() => {});
 }
 function resourceSize(src) {
   const entries = performance.getEntriesByName(src);
@@ -87,9 +92,14 @@ async function processImage(src, sequence) {
   // the real extension from the Blob MIME type (or its file signature).
   if (src.startsWith("blob:")) {
     try {
-      const response = await fetch(src);
-      if (!response.ok) throw new Error(`Blob fetch failed: ${response.status}`);
-      const blob = await response.blob();
+      // Prefer the Blob captured when createObjectURL was called. It remains
+      // available even if the page revokes the URL before our scan completes.
+      let blob = blobCache.get(src);
+      if (!blob) {
+        const response = await fetch(src);
+        if (!response.ok) throw new Error(`Blob fetch failed: ${response.status}`);
+        blob = await response.blob();
+      }
       size = blob.size;
       ext = await sniffImageExtension(blob);
       if (!ext) {
@@ -189,6 +199,15 @@ function stopMonitoring() {
   log("Session stopped; queued items will finish only if already dispatched", { discovered: seen.size });
   publish(true);
 }
+// Receive structured-cloned Blob objects from the MAIN-world bridge.
+window.addEventListener("message", event => {
+  if (event.source !== window || event.data?.source !== "hashirama-blob-bridge" ||
+      event.data.type !== "created" || !event.data.url || !(event.data.blob instanceof Blob)) return;
+  blobCache.set(event.data.url, event.data.blob);
+  log("Captured page Blob object", { url: event.data.url, size: event.data.blob.size, mimeType: event.data.blob.type });
+  if (isSaving) scanAllImages();
+});
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.action === "start") {
     startMonitoring(message.options || {});
@@ -199,7 +218,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     setAutomaticScroll(message.enabled);
     sendResponse({ success: true, enabled: automaticScroll });
   } else if (message.action === "getContentState") {
-    sendResponse({ active: isSaving, saved: seen.size, autoScroll: automaticScroll });
+    sendResponse({ active: isSaving, saved: seen.size, autoScroll: automaticScroll,
+      prefix: currentPrefix, minBytes: filters.minBytes, maxBytes: filters.maxBytes,
+      extensions: filters.extensions });
   }
 });
 log("Content script ready", location.href);
