@@ -7,6 +7,7 @@ const seen = new Set();
 let queue = Promise.resolve();
 let observer = null, scanInterval = null, scrollInterval = null, loadListener = null;
 let automaticScroll = true;
+let sessionCountBase = 0;
 const blobCache = new Map();
 
 const log = (...args) => console.log("[Hashirama][Content]", ...args);
@@ -23,8 +24,8 @@ const filenameFor = ext => `${currentPrefix ? sanitize(currentPrefix) + "_" : ""
 
 function publish(stopped = !isSaving) {
   chrome.runtime.sendMessage({
-    action: "updateCounter", saved: seen.size, stopped, active: isSaving,
-    autoScroll: automaticScroll, prefix: currentPrefix,
+    action: "updateCounter", saved: sessionCountBase + seen.size, stopped, active: isSaving,
+    nextCounter: counter, autoScroll: automaticScroll, prefix: currentPrefix,
     minBytes: filters.minBytes, maxBytes: filters.maxBytes, extensions: filters.extensions
   }).catch(() => {});
 }
@@ -171,8 +172,11 @@ function startMonitoring(options = {}) {
     extensions: Array.isArray(options.extensions) ? options.extensions.map(x => String(x).toLowerCase().replace(/^\./, "")) : ["jpg","jpeg","png","webp"]
   };
   automaticScroll = options.autoScroll !== false;
-  isSaving = true; counter = 1; seen.clear(); queue = Promise.resolve();
-  log("Session started", { prefix: currentPrefix, filters });
+  isSaving = true;
+  counter = Math.max(1, Number(options.counterStart) || 1);
+  sessionCountBase = Math.max(0, Number(options.countBase) || 0);
+  seen.clear(); queue = Promise.resolve();
+  log("Session started", { prefix: currentPrefix, filters, counterStart: counter, countBase: sessionCountBase });
   // Crucial: scan synchronously at start, including images already on screen.
   scanAllImages();
   observer = new MutationObserver(scanAllImages);
@@ -213,14 +217,37 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     startMonitoring(message.options || {});
     sendResponse({ success: true, active: true });
   } else if (message.action === "stop") {
-    stopMonitoring(); sendResponse({ success: true, active: false, saved: seen.size });
+    stopMonitoring(); sendResponse({ success: true, active: false, saved: sessionCountBase + seen.size });
   } else if (message.action === "setAutoScroll") {
     setAutomaticScroll(message.enabled);
     sendResponse({ success: true, enabled: automaticScroll });
   } else if (message.action === "getContentState") {
-    sendResponse({ active: isSaving, saved: seen.size, autoScroll: automaticScroll,
-      prefix: currentPrefix, minBytes: filters.minBytes, maxBytes: filters.maxBytes,
-      extensions: filters.extensions });
+    sendResponse({ active: isSaving, saved: sessionCountBase + seen.size, nextCounter: counter,
+      autoScroll: automaticScroll, prefix: currentPrefix, minBytes: filters.minBytes,
+      maxBytes: filters.maxBytes, extensions: filters.extensions });
   }
 });
 log("Content script ready", location.href);
+
+
+async function restoreSessionAfterNavigation() {
+  try {
+    const state = await chrome.runtime.sendMessage({ action: "getSessionState" });
+    if (!state?.active || isSaving) return;
+    log("Resuming saved session after page navigation", {
+      url: location.href, nextCounter: state.nextCounter, saved: state.saved
+    });
+    startMonitoring({
+      prefix: state.prefix || "",
+      minBytes: state.minBytes || 0,
+      maxBytes: state.maxBytes || 0,
+      extensions: Array.isArray(state.extensions) ? state.extensions : ["jpg", "jpeg", "png", "webp"],
+      autoScroll: state.autoScroll !== false,
+      counterStart: state.nextCounter || 1,
+      countBase: state.saved || 0
+    });
+  } catch (error) {
+    log("Could not restore session after navigation:", error);
+  }
+}
+restoreSessionAfterNavigation();

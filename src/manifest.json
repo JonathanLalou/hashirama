@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Hashirama Image Saver",
-  "version": "2.3.0",
+  "version": "2.5.0",
   "description": "Save displayed images from the active tab with filters and ordered filenames.",
   "icons": {
     "128": "hashirama.png"
