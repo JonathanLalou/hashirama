@@ -2,11 +2,11 @@
 let isSaving = false;
 let counter = 1;
 let currentPrefix = "";
-let filters = { minBytes: 0, maxBytes: 0, extensions: ["jpg", "jpeg", "png", "webp"] };
+let filters = { minBytes: 200000, maxBytes: 0, extensions: ["jpg", "jpeg", "png", "webp"] };
 const seen = new Set();
 let queue = Promise.resolve();
 let observer = null, scanInterval = null, scrollInterval = null, loadListener = null;
-let automaticScroll = true;
+let automaticScroll = false;
 let sessionCountBase = 0;
 const blobCache = new Map();
 
