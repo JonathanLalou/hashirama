@@ -1,50 +1,66 @@
-// content.js — lifecycle-safe image saver for Manifest V3.
-
+// Hashirama content script. Images are discovered in DOM order and queued serially.
 let isSaving = false;
 let counter = 1;
 let currentPrefix = "";
+let filters = { minBytes: 0, maxBytes: 0, extensions: ["jpg", "jpeg", "png", "webp"] };
+const seen = new Set();
+let queue = Promise.resolve();
+let observer = null, scanInterval = null, scrollInterval = null, loadListener = null;
 
-const downloaded = new Set();
-let observer = null;
-let scanInterval = null;
-let scrollInterval = null;
-let loadListener = null;
+const log = (...args) => console.log("[Hashirama][Content]", ...args);
+const pad = n => String(n).padStart(4, "0");
+const sanitize = value => value.replace(/[<>:"/\\|?*]/g, "_").replace(/[. ]+$/g, "");
+const extensionOf = value => {
+  try {
+    const pathname = new URL(value, location.href).pathname;
+    const match = pathname.match(/\.([a-z0-9]+)$/i);
+    return match ? match[1].toLowerCase() : "";
+  } catch { return ""; }
+};
+const filenameFor = ext => `${currentPrefix ? sanitize(currentPrefix) + "_" : ""}${pad(counter++)}.${ext}`;
 
-function pad(num) {
-  return String(num).padStart(4, "0");
+function publish(stopped = !isSaving) {
+  chrome.runtime.sendMessage({ action: "updateCounter", saved: seen.size, stopped }).catch(() => {});
 }
-
-function sanitizeFilename(name) {
-  return name.replace(/[<>:"/\\|?*]/g, "_").replace(/[. ]+$/g, "");
+function resourceSize(src) {
+  const entries = performance.getEntriesByName(src);
+  const entry = entries[entries.length - 1];
+  return entry?.encodedBodySize || entry?.decodedBodySize || 0;
 }
-
-function makeFilename() {
-  const prefix = currentPrefix ? `${sanitizeFilename(currentPrefix)}_` : "";
-  return `${prefix}${pad(counter)}.webp`;
+async function determineSize(src) {
+  const known = resourceSize(src);
+  if (known) return known;
+  // Best effort: cross-origin servers may disallow this request. Unknown sizes are
+  // accepted unless a minimum/maximum filter is configured.
+  try {
+    const response = await fetch(src, { method: "HEAD", cache: "force-cache" });
+    const length = Number(response.headers.get("content-length"));
+    return Number.isFinite(length) && length > 0 ? length : 0;
+  } catch (error) {
+    log("Could not determine byte size; applying extension filter only:", src, error);
+    return 0;
+  }
 }
-
 function blobToDataUrl(blob) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => resolve(reader.result);
-    reader.onerror = () => reject(reader.error || new Error("Unable to read image blob"));
+    reader.onerror = () => reject(reader.error || new Error("FileReader failed"));
     reader.readAsDataURL(blob);
   });
 }
-
-function publishCounter(stopped = false) {
-  chrome.runtime.sendMessage({
-    action: "updateCounter",
-    saved: downloaded.size,
-    stopped
-  });
-}
-
-async function downloadImage(src) {
-  if (!isSaving || !src || downloaded.has(src)) return;
-
-  // Reserve the URL immediately so overlapping scans cannot queue it twice.
-  downloaded.add(src);
+async function processImage(src, sequence) {
+  const ext = extensionOf(src);
+  if (!filters.extensions.includes(ext)) {
+    log("Skipped extension", { sequence, ext, src }); return;
+  }
+  const size = await determineSize(src);
+  if ((filters.minBytes > 0 && size > 0 && size < filters.minBytes) ||
+      (filters.maxBytes > 0 && size > 0 && size > filters.maxBytes)) {
+    log("Skipped size", { sequence, size, src }); return;
+  }
+  if ((filters.minBytes > 0 || filters.maxBytes > 0) && size === 0)
+    log("Size unknown; image accepted because its size could not be measured", { sequence, src });
 
   let downloadUrl = src;
   if (src.startsWith("blob:")) {
@@ -53,141 +69,71 @@ async function downloadImage(src) {
       if (!response.ok) throw new Error(`Blob fetch failed: ${response.status}`);
       downloadUrl = await blobToDataUrl(await response.blob());
     } catch (error) {
-      downloaded.delete(src);
-      console.error("[ImageSaver] Blob conversion failed:", error);
-      return;
+      log("Blob conversion failed", { sequence, src, error }); return;
     }
   }
+  if (!isSaving) { log("Session stopped before dispatch", { sequence, src }); return; }
 
-  // The user may have stopped saving while a blob was being converted.
-  if (!isSaving) {
-    downloaded.delete(src);
-    return;
-  }
-
-  const filename = makeFilename();
-
-  chrome.runtime.sendMessage(
-    { action: "download", url: downloadUrl, filename },
-    (response) => {
-      if (chrome.runtime.lastError) {
-        console.error("[ImageSaver] Download request failed:", chrome.runtime.lastError.message);
-        downloaded.delete(src);
-        return;
-      }
-
-      if (response?.error || !response?.success) {
-        console.error("[ImageSaver] Download failed:", response?.error || "Unknown error");
-        downloaded.delete(src);
-        return;
-      }
-
-      console.log(`[ImageSaver] Download queued: ${filename}`);
-      publishCounter();
-    }
-  );
-
-  // Number is consumed when a download request is successfully dispatched.
-  counter += 1;
-  publishCounter();
+  const filename = filenameFor(ext);
+  log("Dispatching download in discovery order", { sequence, filename, size, src });
+  const response = await chrome.runtime.sendMessage({ action: "download", url: downloadUrl, filename });
+  if (response?.success) log("Download accepted", { sequence, filename, downloadId: response.downloadId });
+  else log("Download request failed", { sequence, filename, error: response?.error });
+  publish();
 }
-
+function enqueue(src) {
+  if (!isSaving || !src || seen.has(src)) return;
+  seen.add(src);
+  const sequence = seen.size;
+  // Serial chain preserves request/discovery order even when individual images
+  // require asynchronous size checks or blob conversion.
+  queue = queue.then(() => processImage(src, sequence)).catch(error => log("Queue item failed", sequence, error));
+}
 function scanAllImages() {
   if (!isSaving) return;
-
-  document.querySelectorAll("img").forEach((img) => {
-    // currentSrc accounts for the actual selected srcset candidate.
-    const src = img.currentSrc || img.src;
-    if (src) void downloadImage(src);
-  });
+  document.querySelectorAll("img").forEach(img => enqueue(img.currentSrc || img.src));
 }
-
-function startMonitoring(prefix = "") {
-  // Starting twice must not create additional observers or timers.
-  if (isSaving) {
-    currentPrefix = prefix;
-    return;
-  }
-
-  isSaving = true;
-  currentPrefix = prefix;
-  counter = 1;
-  downloaded.clear();
-
-  console.log(`[ImageSaver] Monitoring started. Prefix: "${currentPrefix}"`);
-
-  observer = new MutationObserver(() => scanAllImages());
-  observer.observe(document.documentElement, {
-    childList: true,
-    subtree: true,
-    attributes: true,
-    attributeFilter: ["src", "srcset"]
-  });
-
-  // Capture image load events once for this session.
-  loadListener = (event) => {
-    if (event.target instanceof HTMLImageElement) scanAllImages();
+function startMonitoring(options = {}) {
+  if (isSaving) stopMonitoring();
+  currentPrefix = options.prefix || "";
+  filters = {
+    minBytes: Math.max(0, Number(options.minBytes) || 0),
+    maxBytes: Math.max(0, Number(options.maxBytes) || 0),
+    extensions: Array.isArray(options.extensions) ? options.extensions.map(x => String(x).toLowerCase().replace(/^\./, "")) : ["jpg","jpeg","png","webp"]
   };
+  isSaving = true; counter = 1; seen.clear(); queue = Promise.resolve();
+  log("Session started", { prefix: currentPrefix, filters });
+  // Crucial: scan synchronously at start, including images already on screen.
+  scanAllImages();
+  observer = new MutationObserver(scanAllImages);
+  observer.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ["src","srcset"] });
+  loadListener = event => { if (event.target instanceof HTMLImageElement) scanAllImages(); };
   document.addEventListener("load", loadListener, true);
-
-  // A single periodic scan catches lazy-loaded and otherwise missed images.
-  scanInterval = window.setInterval(scanAllImages, 400);
-
-  // Scroll to trigger lazy loading. The interval is always cleared on stop.
-  scrollInterval = window.setInterval(() => {
+  scanInterval = setInterval(scanAllImages, 500);
+  scrollInterval = setInterval(() => {
     if (!isSaving) return;
     window.scrollBy(0, Math.max(1, window.innerHeight * 0.9));
     scanAllImages();
   }, 700);
-
-  // Scan only after an explicit Start command.
-  scanAllImages();
-  window.setTimeout(scanAllImages, 200);
-  window.setTimeout(scanAllImages, 600);
+  publish(false);
 }
-
 function stopMonitoring() {
-  if (!isSaving) {
-    publishCounter(true);
-    return;
-  }
-
   isSaving = false;
-
-  if (observer) {
-    observer.disconnect();
-    observer = null;
-  }
-
-  if (scanInterval !== null) {
-    window.clearInterval(scanInterval);
-    scanInterval = null;
-  }
-
-  if (scrollInterval !== null) {
-    window.clearInterval(scrollInterval);
-    scrollInterval = null;
-  }
-
-  if (loadListener) {
-    document.removeEventListener("load", loadListener, true);
-    loadListener = null;
-  }
-
-  console.log(`[ImageSaver] Monitoring stopped. Download requests: ${downloaded.size}`);
-  publishCounter(true);
+  observer?.disconnect(); observer = null;
+  if (scanInterval !== null) clearInterval(scanInterval); scanInterval = null;
+  if (scrollInterval !== null) clearInterval(scrollInterval); scrollInterval = null;
+  if (loadListener) document.removeEventListener("load", loadListener, true); loadListener = null;
+  log("Session stopped; queued items will finish only if already dispatched", { discovered: seen.size });
+  publish(true);
 }
-
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.action === "start") {
-    startMonitoring(message.prefix || "");
-    sendResponse?.({ success: true, active: isSaving });
+    startMonitoring(message.options || {});
+    sendResponse({ success: true, active: true });
   } else if (message.action === "stop") {
-    stopMonitoring();
-    sendResponse?.({ success: true, active: false, saved: downloaded.size });
+    stopMonitoring(); sendResponse({ success: true, active: false, saved: seen.size });
+  } else if (message.action === "getContentState") {
+    sendResponse({ active: isSaving, saved: seen.size });
   }
 });
-
-// Deliberately no initial scan and no fetch monkey-patching here.
-// Content scripts run in an isolated world, so replacing window.fetch here
-// does not reliably intercept fetch calls made by the page's own JavaScript.
+log("Content script ready", location.href);
