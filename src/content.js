@@ -142,13 +142,36 @@ function enqueue(src) {
   if (!isSaving || !src || seen.has(src)) return;
   seen.add(src);
   const sequence = seen.size;
+  if (src.startsWith("blob:")) log("Discovered Blob image URL", { sequence, src, cached: blobCache.has(src) });
   // Serial chain preserves request/discovery order even when individual images
   // require asynchronous size checks or blob conversion.
   queue = queue.then(() => processImage(src, sequence)).catch(error => log("Queue item failed", sequence, error));
 }
 function scanAllImages() {
   if (!isSaving) return;
-  document.querySelectorAll("img").forEach(img => enqueue(img.currentSrc || img.src));
+
+  // <img> and <source> cover ordinary images and responsive picture/srcset use.
+  document.querySelectorAll("img, source").forEach(element => {
+    if (element.currentSrc) enqueue(element.currentSrc);
+    if (element.src) enqueue(element.src);
+    const srcset = element.getAttribute("srcset") || "";
+    srcset.split(",").forEach(candidate => {
+      const value = candidate.trim().split(/\s+/)[0];
+      if (value) enqueue(value);
+    });
+  });
+
+  // Some readers render pages as CSS background images rather than <img> tags.
+  // Scan inline styles first (cheap), then computed styles for visible elements.
+  document.querySelectorAll("[style]").forEach(element => {
+    const styleText = element.getAttribute("style") || "";
+    for (const match of styleText.matchAll(/url\([\"']?(blob:[^\"')]+)[\"']?\)/gi)) enqueue(match[1]);
+  });
+  for (const element of document.querySelectorAll("body *")) {
+    const value = getComputedStyle(element).backgroundImage;
+    if (!value || value === "none" || !value.includes("blob:")) continue;
+    for (const match of value.matchAll(/url\([\"']?(blob:[^\"')]+)[\"']?\)/gi)) enqueue(match[1]);
+  }
 }
 function setAutomaticScroll(enabled) {
   automaticScroll = Boolean(enabled);
@@ -180,7 +203,7 @@ function startMonitoring(options = {}) {
   // Crucial: scan synchronously at start, including images already on screen.
   scanAllImages();
   observer = new MutationObserver(scanAllImages);
-  observer.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ["src","srcset"] });
+  observer.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ["src","srcset","style","class"] });
   loadListener = event => { if (event.target instanceof HTMLImageElement) scanAllImages(); };
   document.addEventListener("load", loadListener, true);
   scanInterval = setInterval(scanAllImages, 500);
@@ -205,12 +228,22 @@ function stopMonitoring() {
 }
 // Receive structured-cloned Blob objects from the MAIN-world bridge.
 window.addEventListener("message", event => {
-  if (event.source !== window || event.data?.source !== "hashirama-blob-bridge" ||
-      event.data.type !== "created" || !event.data.url || !(event.data.blob instanceof Blob)) return;
-  blobCache.set(event.data.url, event.data.blob);
-  log("Captured page Blob object", { url: event.data.url, size: event.data.blob.size, mimeType: event.data.blob.type });
+  const data = event.data;
+  if (event.source !== window || data?.source !== "hashirama-blob-bridge" ||
+      data.type !== "created" || typeof data.url !== "string" ||
+      !data.url.startsWith("blob:") || !data.blob ||
+      typeof data.blob.size !== "number" || typeof data.blob.slice !== "function" ||
+      typeof data.blob.arrayBuffer !== "function") return;
+  blobCache.set(data.url, data.blob);
+  log("Captured page Blob object", { url: data.url, size: data.blob.size, mimeType: data.blob.type || data.mimeType || "" });
+  // The Blob can be created before the corresponding <img> is inserted or its
+  // src is assigned. Re-scan immediately and let the observer/interval catch
+  // subsequent DOM changes as well.
   if (isSaving) scanAllImages();
 });
+// Ask the MAIN-world bridge to replay Blob URLs created before this listener
+// was installed (the bridge starts at document_start; this script at idle).
+window.postMessage({ source: "hashirama-blob-bridge", type: "request-existing" }, "*");
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.action === "start") {
